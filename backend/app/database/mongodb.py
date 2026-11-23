@@ -21,7 +21,7 @@ def init_db():
     
     # Try real MongoDB first
     try:
-        real_client = MongoClient(settings.MONGODB_URI, serverSelectionTimeoutMS=2500, connectTimeoutMS=2500, timeoutMS=3000)
+        real_client = MongoClient(settings.MONGODB_URI, serverSelectionTimeoutMS=4000, connectTimeoutMS=4000, timeoutMS=10000, socketTimeoutMS=10000)
         # Verify connection
         real_client.admin.command("ping")
         _client = real_client

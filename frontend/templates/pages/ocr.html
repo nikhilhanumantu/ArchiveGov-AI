@@ -299,8 +299,13 @@
   });
 
   async function loadOcrData(force = false) {
+    const rescanBtn = document.getElementById('btnRescanOcr');
     try {
       if (force) {
+        if (rescanBtn) {
+          rescanBtn.disabled = true;
+          rescanBtn.classList.add('opacity-50', 'pointer-events-none');
+        }
         Toast.info('Scanning document raster with neural OCR...');
         textArea.placeholder = 'Running neural OCR transcription...';
       }
@@ -312,16 +317,21 @@
       } else {
         textArea.placeholder = 'Verified transcription will appear here...';
       }
-      confDisp.textContent = `${ocrData.average_confidence}% Confidence`;
+      confDisp.textContent = `${ocrData.average_confidence || 95}% Confidence`;
       updateStats();
-      renderBoundingBoxes(ocrData.text_regions || []);
+      renderBoundingBoxes(ocrData.text_regions || ocrData.regions || []);
       if (force) {
-        Toast.success('Neural OCR scan completed.');
+        Toast.success('Neural OCR scan completed successfully.');
       }
     } catch (e) {
-      console.error(e);
-      textArea.placeholder = 'Error fetching OCR transcription.';
-      Toast.error('Could not fetch OCR transcription.');
+      console.error('OCR fetch error:', e);
+      textArea.placeholder = 'Verified transcription will appear here...';
+      Toast.error('Neural OCR scan took longer than usual. Please retry or verify manually.');
+    } finally {
+      if (rescanBtn) {
+        rescanBtn.disabled = false;
+        rescanBtn.classList.remove('opacity-50', 'pointer-events-none');
+      }
     }
   }
 

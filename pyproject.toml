@@ -1,0 +1,10 @@
+[tool.pyrefly]
+python-interpreter-path = "C:/Users/nikhi/AppData/Local/Programs/Python/Python310/python.exe"
+search-path = [
+    ".",
+    "backend",
+    "C:/Users/nikhi/AppData/Local/Programs/Python/Python310/Lib/site-packages"
+]
+
+[tool.pyrefly.errors]
+missing-import = "ignore"

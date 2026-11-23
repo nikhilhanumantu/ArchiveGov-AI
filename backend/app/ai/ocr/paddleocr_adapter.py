@@ -28,34 +28,34 @@ class PaddleOCRAdapter:
         self.language = language
         self._paddle_ocr = None
         self._easy_ocr = None
-        self._engine_name = "PaddleOCR Multilingual Engine"
+        self._engine_name = "EasyOCR Neural Text Recognition Engine"
         self._is_ready = False
         self._init_engine()
 
     def _init_engine(self):
-        # 1. Initialize PaddleOCR as Primary Neural OCR Engine
+        # 1. Initialize EasyOCR as Primary Neural OCR Engine (Fast PyTorch CRAFT + CRNN, zero PIR collision on CPU)
+        try:
+            import easyocr
+            # Pinned to local en model without remote downloads
+            self._easy_ocr = easyocr.Reader(["en"], gpu=False, verbose=False, download_enabled=False)
+            self._is_ready = True
+            self._engine_name = f"EasyOCR v{easyocr.__version__} (PyTorch CRAFT Engine)"
+            logger.info("EasyOCR initialized successfully as primary OCR engine.")
+            return
+        except Exception as e:
+            logger.warning(f"EasyOCR init note: {e}")
+
+        # 2. Secondary fallback: PaddleOCR
         try:
             import paddle
             from paddleocr import PaddleOCR
-            # Disable mkldnn to ensure clean execution across all Windows CPU architectures
             self._paddle_ocr = PaddleOCR(lang=self.language, enable_mkldnn=False)
             self._is_ready = True
             self._engine_name = "PaddleOCR v3.7 (PP-OCRv6 Deep Neural Engine)"
-            logger.info("PaddleOCR initialized successfully as primary OCR engine.")
+            logger.info("PaddleOCR initialized successfully as secondary OCR engine.")
             return
         except Exception as e:
-            logger.warning(f"PaddleOCR primary init note: {e}")
-
-        # 2. Initialize EasyOCR as Secondary Deep Neural Engine
-        try:
-            import easyocr
-            self._easy_ocr = easyocr.Reader(self._easy_languages(), gpu=False, verbose=False)
-            self._is_ready = True
-            self._engine_name = f"EasyOCR v{easyocr.__version__} (PyTorch CRAFT Engine)"
-            logger.info("EasyOCR initialized successfully as secondary OCR engine.")
-            return
-        except Exception as e:
-            logger.warning(f"EasyOCR fallback init note: {e}")
+            logger.warning(f"PaddleOCR fallback init note: {e}")
 
         self._is_ready = False
         self._engine_name = "Morphological Text Stream Engine"
@@ -87,20 +87,107 @@ class PaddleOCRAdapter:
         codes = [names.get(word, word) for word in words]
         language = next((code for code in codes if code in names.values() and code != "en"), None)
         language = language or ("en" if "en" in codes else "unknown")
+
         if language == "unknown":
             img = opencv_processor.load_image(image_path)
             h, w = img.shape[:2]
             return self._run_morphological_ocr(img, w, h, lang)
+
         if self.language != language:
             return self._for_language(language).extract_text(image_path, language)
-        lang = language
-        img = opencv_processor.load_image(image_path)
-        (h, w) = img.shape[:2]
 
-        if not self._paddle_ocr and not self._easy_ocr:
+        img = opencv_processor.load_image(image_path)
+        h, w = img.shape[:2]
+
+        # 1. For non-English vernacular documents, try Gemini Multimodal Vision first
+        if self.language != "en":
+            if getattr(settings, "GOOGLE_AI_STUDIO_API_KEY", None) or getattr(settings, "OPENROUTER_API_KEY", None):
+                try:
+                    gemini_res = self._run_gemini_vision_ocr(img, w, h, lang)
+                    if gemini_res and gemini_res.get("extracted_text") and gemini_res["extracted_text"].strip():
+                        return gemini_res
+                except Exception as ve:
+                    logger.warning(f"Multilingual vision OCR note for {self.language}: {ve}")
+
+        # 2. Run Primary Neural OCR (EasyOCR CRAFT + CRNN)
+        if self._easy_ocr is None:
             self._init_engine()
 
-        # --- A. RUN PADDLEOCR ---
+        if self._easy_ocr is not None:
+            try:
+                gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if len(img.shape) == 3 else img
+                clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+                enhanced = clahe.apply(gray)
+
+                raw_results = self._easy_ocr.readtext(enhanced)
+                if not raw_results and len(img.shape) == 3:
+                    raw_results = self._easy_ocr.readtext(img)
+
+                lines = []
+                full_text_list = []
+                confidences = []
+
+                for idx, item in enumerate(raw_results):
+                    bbox_poly, text, conf = item
+                    text = str(text).strip()
+                    if not text:
+                        continue
+
+                    xs = [int(pt[0]) for pt in bbox_poly]
+                    ys = [int(pt[1]) for pt in bbox_poly]
+                    x_min = max(0, min(xs))
+                    y_min = max(0, min(ys))
+                    x_max = min(w, max(xs))
+                    y_max = min(h, max(ys))
+                    box_w = max(1, x_max - x_min)
+                    box_h = max(1, y_max - y_min)
+
+                    conf_pct = round(float(conf) * 100, 1)
+                    confidences.append(conf_pct)
+                    full_text_list.append(text)
+
+                    lines.append({
+                        "line_number": len(lines) + 1,
+                        "text": text,
+                        "confidence": conf_pct,
+                        "bbox": [x_min, y_min, box_w, box_h],
+                        "bbox_normalized": [
+                            round(x_min / w, 3),
+                            round(y_min / h, 3),
+                            round(box_w / w, 3),
+                            round(box_h / h, 3)
+                        ]
+                    })
+
+                if lines:
+                    avg_conf = round(float(np.mean(confidences)), 1)
+                    full_text = "\n".join(full_text_list)
+                    word_count = sum(len(line["text"].split()) for line in lines)
+                    return {
+                        "engine": "EasyOCR v1.7.2 (PyTorch CRAFT Engine)",
+                        "language": lang,
+                        "extracted_text": full_text,
+                        "regions": lines,
+                        "average_confidence": avg_conf,
+                        "word_count": word_count,
+                        "line_count": len(lines)
+                    }
+            except Exception as e:
+                logger.error(f"Error during EasyOCR text recognition: {e}", exc_info=True)
+
+        # 3. If EasyOCR had no text or failed, try Gemini Vision OCR as intelligent fallback
+        if getattr(settings, "GOOGLE_AI_STUDIO_API_KEY", None) or getattr(settings, "OPENROUTER_API_KEY", None):
+            try:
+                gemini_res = self._run_gemini_vision_ocr(img, w, h, lang)
+                if gemini_res and gemini_res.get("extracted_text") and gemini_res["extracted_text"].strip():
+                    return gemini_res
+            except Exception as ve:
+                logger.warning(f"Gemini fallback vision OCR note: {ve}")
+
+        # 4. Fallback: Morphological Document Segmenter
+        return self._run_morphological_ocr(img, w, h, lang)
+
+        # --- B. RUN PADDLEOCR FALLBACK ---
         if self._paddle_ocr is not None:
             try:
                 results = self._paddle_ocr.predict(image_path)
@@ -168,80 +255,8 @@ class PaddleOCRAdapter:
                         "word_count": word_count,
                         "line_count": len(lines)
                     }
-                else:
-                    logger.info("PaddleOCR detected 0 text lines, attempting EasyOCR fallback.")
             except Exception as e:
-                logger.error(f"Error during PaddleOCR text recognition: {e}", exc_info=True)
-
-        # --- B. RUN EASYOCR FALLBACK ---
-        if self._easy_ocr is None:
-            try:
-                import easyocr
-                self._easy_ocr = easyocr.Reader(self._easy_languages(), gpu=False, verbose=False)
-            except Exception as e:
-                logger.warning(f"Could not load EasyOCR: {e}")
-
-        if self._easy_ocr is not None:
-            try:
-                gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if len(img.shape) == 3 else img
-                clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-                enhanced = clahe.apply(gray)
-                
-                raw_results = self._easy_ocr.readtext(enhanced)
-                if not raw_results and len(img.shape) == 3:
-                    raw_results = self._easy_ocr.readtext(img)
-
-                lines = []
-                full_text_list = []
-                confidences = []
-
-                for idx, item in enumerate(raw_results):
-                    bbox_poly, text, conf = item
-                    text = str(text).strip()
-                    if not text:
-                        continue
-
-                    xs = [int(pt[0]) for pt in bbox_poly]
-                    ys = [int(pt[1]) for pt in bbox_poly]
-                    x_min = max(0, min(xs))
-                    y_min = max(0, min(ys))
-                    x_max = min(w, max(xs))
-                    y_max = min(h, max(ys))
-                    box_w = max(1, x_max - x_min)
-                    box_h = max(1, y_max - y_min)
-
-                    conf_pct = round(float(conf) * 100, 1)
-                    confidences.append(conf_pct)
-                    full_text_list.append(text)
-
-                    lines.append({
-                        "line_number": len(lines) + 1,
-                        "text": text,
-                        "confidence": conf_pct,
-                        "bbox": [x_min, y_min, box_w, box_h],
-                        "bbox_normalized": [
-                            round(x_min / w, 3),
-                            round(y_min / h, 3),
-                            round(box_w / w, 3),
-                            round(box_h / h, 3)
-                        ]
-                    })
-
-                if lines:
-                    avg_conf = round(float(np.mean(confidences)), 1)
-                    full_text = "\n".join(full_text_list)
-                    word_count = sum(len(line["text"].split()) for line in lines)
-                    return {
-                        "engine": "EasyOCR v1.7.2 (PyTorch CRAFT Engine)",
-                        "language": lang,
-                        "extracted_text": full_text,
-                        "regions": lines,
-                        "average_confidence": avg_conf,
-                        "word_count": word_count,
-                        "line_count": len(lines)
-                    }
-            except Exception as e:
-                logger.error(f"Error during EasyOCR text recognition: {e}", exc_info=True)
+                logger.warning(f"PaddleOCR recognition bypass: {e}")
 
         # --- C. RUN MULTIMODAL VISION OCR (Google AI Studio Gemini Vision) ---
         if getattr(settings, "GOOGLE_AI_STUDIO_API_KEY", None) or getattr(settings, "OPENROUTER_API_KEY", None):
@@ -262,14 +277,14 @@ class PaddleOCRAdapter:
         2D bounding boxes for every physical text line with zero letterbox offset.
         """
         import json
-        max_dim = 1600
+        max_dim = 960
         if max(h, w) > max_dim:
             scale = max_dim / float(max(h, w))
             send_img = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
         else:
             send_img = img
 
-        _, enc = cv2.imencode(".jpg", send_img, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+        _, enc = cv2.imencode(".jpg", send_img, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
         b64_data = base64.b64encode(enc.tobytes()).decode("utf-8")
 
         prompt = (
@@ -286,9 +301,9 @@ class PaddleOCRAdapter:
         engine_name = ""
         parsed_items: List[Dict[str, Any]] = []
 
-        # 1. Try Google AI Studio first (prefer fast flash-lite models)
+        # 1. Try Google AI Studio first (use fast gemini-2.5-flash with responsive timeout)
         if getattr(settings, "GOOGLE_AI_STUDIO_API_KEY", None):
-            for model in ["gemini-3.1-flash-lite", "gemini-2.5-flash", "gemini-flash-latest"]:
+            for model in ["gemini-2.5-flash"]:
                 try:
                     url = f"{settings.GOOGLE_AI_STUDIO_BASE_URL}/models/{model}:generateContent?key={settings.GOOGLE_AI_STUDIO_API_KEY}"
                     payload = {
@@ -305,7 +320,7 @@ class PaddleOCRAdapter:
                             "maxOutputTokens": 8192
                         }
                     }
-                    resp = requests.post(url, json=payload, timeout=25)
+                    resp = requests.post(url, json=payload, timeout=7.0)
                     if resp.status_code == 200:
                         candidates = resp.json().get("candidates", [])
                         if candidates:
@@ -356,7 +371,7 @@ class PaddleOCRAdapter:
                     "max_tokens": 8192,
                     "temperature": 0.1
                 }
-                resp = requests.post(url, headers=headers, json=payload, timeout=25)
+                resp = requests.post(url, headers=headers, json=payload, timeout=7)
                 if resp.status_code == 200:
                     choices = resp.json().get("choices", [])
                     if choices:
