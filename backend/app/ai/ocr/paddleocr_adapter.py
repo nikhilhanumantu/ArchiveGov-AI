@@ -123,11 +123,8 @@ class PaddleOCRAdapter:
                 if not raw_results and len(img.shape) == 3:
                     raw_results = self._easy_ocr.readtext(img)
 
-                lines = []
-                full_text_list = []
-                confidences = []
-
-                for idx, item in enumerate(raw_results):
+                raw_boxes = []
+                for item in raw_results:
                     bbox_poly, text, conf = item
                     text = str(text).strip()
                     if not text:
@@ -142,36 +139,88 @@ class PaddleOCRAdapter:
                     box_w = max(1, x_max - x_min)
                     box_h = max(1, y_max - y_min)
 
-                    conf_pct = round(float(conf) * 100, 1)
-                    confidences.append(conf_pct)
-                    full_text_list.append(text)
-
-                    lines.append({
-                        "line_number": len(lines) + 1,
+                    raw_boxes.append({
+                        "xmin": x_min, "ymin": y_min, "xmax": x_max, "ymax": y_max,
+                        "w": box_w, "h": box_h,
+                        "y_center": (y_min + y_max) / 2.0,
                         "text": text,
-                        "confidence": conf_pct,
-                        "bbox": [x_min, y_min, box_w, box_h],
-                        "bbox_normalized": [
-                            round(x_min / w, 3),
-                            round(y_min / h, 3),
-                            round(box_w / w, 3),
-                            round(box_h / h, 3)
-                        ]
+                        "conf": round(float(conf) * 100, 1)
                     })
 
-                if lines:
-                    avg_conf = round(float(np.mean(confidences)), 1)
-                    full_text = "\n".join(full_text_list)
-                    word_count = sum(len(line["text"].split()) for line in lines)
-                    return {
-                        "engine": "EasyOCR v1.7.2 (PyTorch CRAFT Engine)",
-                        "language": lang,
-                        "extracted_text": full_text,
-                        "regions": lines,
-                        "average_confidence": avg_conf,
-                        "word_count": word_count,
-                        "line_count": len(lines)
-                    }
+                if raw_boxes:
+                    # Spatial 2D line clustering: group words into horizontal lines
+                    raw_boxes.sort(key=lambda b: (b["y_center"], b["xmin"]))
+                    grouped_lines = []
+                    for b in raw_boxes:
+                        matched = None
+                        best_dist = 9999
+                        for line in grouped_lines:
+                            line_y = np.mean([item["y_center"] for item in line])
+                            line_h = np.mean([item["h"] for item in line])
+                            dist = abs(b["y_center"] - line_y)
+                            max_dist = max(10, line_h * 0.65)
+                            if dist <= max_dist and dist < best_dist:
+                                best_dist = dist
+                                matched = line
+                        if matched is not None:
+                            matched.append(b)
+                        else:
+                            grouped_lines.append([b])
+
+                    grouped_lines.sort(key=lambda l: np.min([item["ymin"] for item in l]))
+
+                    lines = []
+                    full_text_list = []
+                    confidences = []
+
+                    for l in grouped_lines:
+                        l.sort(key=lambda item: item["xmin"])
+                        line_xmin = min(item["xmin"] for item in l)
+                        line_ymin = min(item["ymin"] for item in l)
+                        line_xmax = max(item["xmax"] for item in l)
+                        line_ymax = max(item["ymax"] for item in l)
+                        line_w = max(1, line_xmax - line_xmin)
+                        line_h = max(1, line_ymax - line_ymin)
+                        line_conf = round(float(np.mean([item["conf"] for item in l])), 1)
+
+                        words = []
+                        for item in l:
+                            w_txt = re.sub(r"^[\~`\'\"]+|[\~`]+$", "", item["text"].strip())
+                            if w_txt:
+                                words.append(w_txt)
+                        line_text = " ".join(words)
+                        if not line_text:
+                            continue
+
+                        confidences.append(line_conf)
+                        full_text_list.append(line_text)
+
+                        lines.append({
+                            "line_number": len(lines) + 1,
+                            "text": line_text,
+                            "confidence": line_conf,
+                            "bbox": [line_xmin, line_ymin, line_w, line_h],
+                            "bbox_normalized": [
+                                round(line_xmin / w, 3),
+                                round(line_ymin / h, 3),
+                                round(line_w / w, 3),
+                                round(line_h / h, 3)
+                            ]
+                        })
+
+                    if lines:
+                        avg_conf = round(float(np.mean(confidences)), 1)
+                        full_text = "\n".join(full_text_list)
+                        word_count = sum(len(line["text"].split()) for line in lines)
+                        return {
+                            "engine": "EasyOCR v1.7.2 (PyTorch CRAFT Line Clustering)",
+                            "language": lang,
+                            "extracted_text": full_text,
+                            "regions": lines,
+                            "average_confidence": avg_conf,
+                            "word_count": word_count,
+                            "line_count": len(lines)
+                        }
             except Exception as e:
                 logger.error(f"Error during EasyOCR text recognition: {e}", exc_info=True)
 

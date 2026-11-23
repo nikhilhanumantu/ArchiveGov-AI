@@ -31,11 +31,14 @@ class OCRRepository:
             # Legacy OCR rows predate per-run IDs. Only use rows without a version
             # or the matching legacy release label on an older master.
             version = get_db().document_versions.find_one({"document_id": document_id, "version_id": version_id}) or {}
-            legacy_labels = [None]
+            legacy_labels = [None, "v1.0"]
             legacy_master = version.get("file_key") == "restored_" + (doc.get("original_file_key") or "")
             if version.get("version_number") == "v2.0" or (legacy_master and version.get("version_number") != "v1.1"):
                 legacy_labels.append("v2.0")
             res = self.collection.find_one({"document_id": document_id, "version_id": {"$in": legacy_labels}})
+            # Fallback: find any matching OCR record for this document
+            if res is None:
+                res = self.collection.find_one({"document_id": document_id})
         if res and "_id" in res:
             res["_id"] = str(res["_id"])
         return res
