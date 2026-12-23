@@ -36,7 +36,8 @@ In accordance with sovereign government frontend simplicity, longevity, and high
 | **Database** | MongoDB (PyMongo) with Auto-Failover to Disk Persistence | Stores users, documents, restoration jobs, version lineage, OCR extractions, notifications, and immutable audit logs |
 | **CV & Enhancement** | OpenCV 4.x, NumPy, Pillow, Scikit-Image, Real-ESRGAN | Sauvola adaptive binarization, bilateral denoising, minAreaRect deskew, CLAHE contrast stretching, 4x super-resolution |
 | **Generative Inpainting** | LaMa (Large Mask Inpainting) / OpenCV Navier-Stokes | Deep Fast Fourier Convolutions (FFC) filling tears, stains, and voids via interactive user mask brush |
-| **OCR & Layout** | PaddleOCR (PP-OCRv4) / Morphological Segmenter | Multilingual script recognition (English, Hindi, Marathi, Bengali, Urdu, Tamil) with TXT, JSON, DOCX, and PDF exporters |
+| **OCR & Layout** | PaddleOCR (PP-OCRv4) / EasyOCR / Morphological Segmenter | Multilingual script recognition (English, Hindi, Marathi, Bengali, Urdu, Tamil) with TXT, JSON, DOCX, and PDF exporters |
+| **RAG & Copilot** | Lexical BM25 + TF-IDF (`rag_chunks`) + Gemini / OpenRouter / Offline Fallback | Grounded "Ask Archive" Q&A with overlapping ~120-word chunking, archival domain boosting, Unicode/Indic tokenization, inline `[DOC-ID]` citations, and offline deterministic synthesis (no vector DB / dense embeddings) |
 | **Security & RBAC** | PBKDF2-HMAC-SHA256 (200K iter), JWT, HTTP-only Cookies | 4 Role Tiers: Administrator, Archive Officer, Reviewer, Data Operator |
 
 ---
@@ -69,6 +70,7 @@ In accordance with sovereign government frontend simplicity, longevity, and high
           │  Stage 4: LaMa Generative Inpainting (Interactive Mask)   │
           │  Stage 5: PaddleOCR Multilingual Layout & Transcription  │
           │  Stage 6: Quality Evaluation (PSNR, SSIM, Sharpness)     │
+          │  Stage 7: Lexical RAG Indexing & Copilot Q&A (BM25+TFIDF)│
           │                                                           │
           └───────────────────────────────────────────────────────────┘
                                       │
@@ -102,6 +104,7 @@ ArchiveGov-AI/
 │   │   │   ├── enhancement/         # Real-ESRGAN 4x super-resolution adapter
 │   │   │   ├── inpainting/          # LaMa generative inpainting adapter
 │   │   │   ├── ocr/                 # PaddleOCR multilingual adapter & file exporters
+│   │   │   ├── rag/                 # Lexical BM25 + TF-IDF indexing & Archive Copilot
 │   │   │   └── evaluation/          # PSNR, SSIM, Sharpness & Contrast metrics
 │   │   ├── workers/
 │   │   │   └── job_worker.py        # Background thread sequential pipeline runner
@@ -240,7 +243,11 @@ py -m pytest -v tests/
 ArchiveGov AI implements an **Honest Architecture** pattern:
 - **Real-ESRGAN Adapter:** Detects if local PyTorch weights exist (`RealESRGAN_x4plus.pth`). If GPU/weights are configured, it invokes neural super-resolution; otherwise, it automatically applies an advanced Lanczos-4 sharpness stretching kernel without breaking.
 - **LaMa Inpainting Adapter:** Detects if Fourier Convolutions checkpoint (`big-lama.pt`) is loaded. If absent, it invokes OpenCV Navier-Stokes and Telea fast marching algorithms with seamless Poisson blending.
-- **PaddleOCR Adapter:** Uses non-blocking `importlib.util.find_spec` detection. If PaddleOCR is present, neural multi-language extraction runs; otherwise, an adaptive Otsu morphology segmenter identifies text lines and blocks.
+- **PaddleOCR Adapter:** Uses non-blocking `importlib.util.find_spec` detection. If PaddleOCR is present, neural multi-language extraction runs; otherwise, EasyOCR or an adaptive Otsu morphology segmenter identifies text lines and blocks.
+- **RAG & Archive Copilot (`backend/app/ai/rag/`):** Implements a **lexical (BM25 + TF-IDF) RAG pipeline** — **not** a dense vector-database stack (no FAISS, Chroma, Pinecone, or embedding model).
+  - **Chunking & Indexing (`index_service.py`):** Combines document metadata with OCR text (`corrected_text` / `extracted_text`), splits into overlapping ~120-word chunks (25–30 word overlap depending on path), supports Unicode/Indic tokenization (`\u0900-\u0D7F`), and persists chunks in MongoDB's `rag_chunks` collection.
+  - **Retrieval (`archive_copilot.py`):** Ranks candidates with BM25 + TF-IDF cosine scoring and archival domain keyword boosting (e.g., `acres`, `survey`, `collectorate`, `ryotwari`, `patta`), optionally filtered by `department` and `document_id`, returning `top_k=5` cited excerpts with `/app/archive` and `/app/ocr` links.
+  - **Synthesis (3-Tier Fallback):** Injects retrieved excerpts into a grounded prompt enforcing inline `[DOC-ID]` citations: (1) Google AI Studio (`gemini-2.5-flash`) → (2) OpenRouter (`google/gemini-2.5-flash`) → (3) Offline deterministic synthesis (`offline_sovereign_rag`) summarizing matched records, figures, and verbatim excerpts without internet or API keys.
 - **Database Engine:** Attempts connection to MongoDB on port 27017. If no MongoDB server is running, it activates an embedded JSON disk persistence engine (`backend/data/mongodb_fallback.json`) ensuring continuous persistence without failure, while accurately reporting true driver status in `/settings`.
 
 ---
