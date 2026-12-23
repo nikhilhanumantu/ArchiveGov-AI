@@ -6,10 +6,12 @@ from backend.app.core.config import FRONTEND_DIR, settings
 from backend.app.core.dependencies import get_current_user_optional
 from backend.app.core.permissions import Role
 from backend.app.database.repositories.document_repo import DocumentRepository
+from backend.app.database.repositories.ocr_repo import OCRRepository
 
 templates = Jinja2Templates(directory=str(FRONTEND_DIR / "templates"))
 router = APIRouter(include_in_schema=False)
 doc_repo = DocumentRepository()
+ocr_repo = OCRRepository()
 
 def resolve_active_document(document_id: str = None) -> tuple:
     """Resolve requested document, or dynamically pick the latest user-uploaded document."""
@@ -174,12 +176,14 @@ def ocr_page(request: Request, document_id: str = None, user: dict = Depends(get
     if redirect:
         return redirect
     doc, document_id, all_docs = resolve_active_document(document_id)
+    ocr_record = ocr_repo.find_by_document_id(document_id) if document_id else None
     return templates.TemplateResponse(request=request, name="pages/ocr.html", context={
         "user": user,
         "active_page": "ocr-and-text-extraction",
         "document": doc,
         "document_id": document_id,
         "all_documents": all_docs,
+        "ocr_record": ocr_record,
         "app_name": settings.APP_NAME
     })
 
